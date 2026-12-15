@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>GPX logger</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:520px;padding:8px 12px 40px;background:#fff;color:#000;font:16px/1.35 -apple-system,system-ui,sans-serif;-webkit-user-select:none;user-select:none;-webkit-text-size-adjust:100%}
+button,input{font:inherit;color:inherit;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
+button{border:2px solid #000;border-radius:12px;background:#fff;font-weight:700;cursor:pointer}
+button:active{background:#ffd400}
+#clock{font-size:46px;font-weight:700;line-height:1.1;text-align:center;font-variant-numeric:tabular-nums}
+#clock small{font-size:18px}
+#sync{text-align:center;font-size:14px;height:20px;white-space:nowrap}
+#state{margin:8px 0;padding:8px;border-radius:12px;text-align:center;font-size:21px;font-weight:800;background:#ddd}
+#state.on{background:#087a2c;color:#fff}
+#state.bad{background:#c80000;color:#fff}
+/* fixed height: a warning that appears must never move the buttons under the thumb */
+#warn{height:62px;overflow:auto;margin:4px 0;padding:3px 8px;border-radius:10px;font-size:14px;line-height:1.3;font-weight:600}
+#warn.on{background:#ffe08a}
+#stats{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;text-align:center}
+#stats b{display:block;font-size:25px;font-variant-numeric:tabular-nums}
+#last{margin:4px 0;text-align:center;font-weight:700;height:22px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+#go{width:100%;height:66px;font-size:25px;background:#087a2c;color:#fff;border-color:#087a2c}
+#go.stop{background:#c80000;border-color:#c80000}
+#marks{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:18px 0 10px}
+#marks button{height:66px;font-size:19px;padding:0}
+#marks button.done{background:#cfe6ff}
+#marks button:active,#marks button.hit{background:#ffd400}
+form{display:flex;gap:8px}
+#txt{flex:1;min-width:0;height:54px;font-size:18px;padding:0 12px;border:2px solid #000;border-radius:12px;-webkit-user-select:text;user-select:text}
+form button{width:96px;font-size:19px}
+#save{width:100%;height:62px;margin-top:10px;font-size:22px;background:#0b4fd0;border-color:#0b4fd0;color:#fff}
+#more{display:flex;gap:8px;margin-top:10px}
+#more button{flex:1;height:46px;border-width:1px}
+#foot{margin-top:12px;font-size:14px;color:#333}
+dialog{border:3px solid #000;border-radius:16px;width:min(92vw,400px);font-size:19px;padding:18px}
+dialog::backdrop{background:#000a}
+dialog div{display:grid;gap:10px;margin-top:16px}
+dialog button{height:58px}
+</style>
+</head>
+<body>
+<div id="clock">--:--:--.- <small>UTC</small></div>
+<div id="sync">Checking the clock...</div>
+<div id="state">Not logging</div>
+<div id="stats">
+  <div><b id="el">0:00</b>elapsed</div>
+  <div><b id="n">0</b>points</div>
+  <div><b id="acc">-</b>accuracy</div>
+</div>
+<div id="last">No label yet</div>
+<div id="warn"></div>
+<button id="go">Start</button>
+<div id="marks"></div>
+<form id="f"><input id="txt" placeholder="Other label" maxlength="60" autocomplete="off" enterkeyhint="done"><button>Label</button></form>
+<button id="save">Save / Share GPX</button>
+<div id="more"><button id="dl">Download instead</button><button id="clr">Clear</button></div>
+<div id="foot"><span id="off">Not yet stored for offline use.</span> Keep this page open and the screen on: iPhone stops it when the screen locks or you switch app. The track stays on this phone.</div>
+<dialog id="dlg"><span id="q"></span><div><button id="no"></button><button id="yes"></button></div></dialog>
+
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const GAP = 5000;              // ms without a fix that counts as a gap (new track segment)
+const recs = [];               // everything logged; mirrored in IndexedDB record by record
+let db = null, watchId = null, logging = false, startT = 0, lastPt = null, lastWatch = 0;
+let sync = null, syncing = false, lock = null, unsaved = false, dead = false, dbBad = '', wErr = '', wLock = '';
+
+/* ---------- storage: one small write per record, so a reload or crash loses nothing ---------- */
+const openDb = () => new Promise((ok, no) => {
+  const r = indexedDB.open('gpxlogger', 1);
+  r.onupgradeneeded = () => r.result.createObjectStore('log', {autoIncrement: true});
+  r.onsuccess = () => ok(r.result);
+  r.onerror = () => no(r.error);
+});
+function storeFail(e) {
+  dbBad = 'Track is NOT being stored on the phone (' + (e && e.name || e) + '). A reload would lose it: save often.';
+}
+function add(rec) {
+  recs.push(rec);
+  if (rec.k === 'p' || rec.k === 'l') unsaved = true;
+  if (!db) return;
+  try {
+    const t = db.transaction('log', 'readwrite');
+    t.objectStore('log').add(rec);
+    t.oncomplete = () => { dbBad = ''; };
+    t.onerror = t.onabort = () => storeFail(t.error);
+  } catch (e) { storeFail(e); }
+}
+const ev = (what, t = Date.now()) => add({k: 'e', t, what});
+
+/* ---------- clock: compare the phone clock with the Date header of the page's own host ----------
+   The header has whole seconds, so each request only says "true time was in [S, S+1) at some moment
+   between sending and receiving". Requests are aimed at second boundaries and the ranges intersected. */
+const wait = ms => new Promise(r => setTimeout(r, ms));
+async function doSync() {
+  if (syncing || dead) return;
+  syncing = true;
+  let lo = -Infinity, hi = Infinity, rtt = 200;
+  const base = Date.now() - performance.now(), now = () => base + performance.now();
+  try {
+    for (let i = 0; i < 9 && hi - lo > 160; i++) {
+      if (i) { const c = (lo + hi) / 2; await wait(1000 - (((now() + c + rtt / 2) % 1000) + 1000) % 1000); }
+      const ac = new AbortController(), tm = setTimeout(() => ac.abort(), 5000);
+      const a = now();
+      const r = await fetch(location.pathname, {method: 'HEAD', cache: 'no-store', signal: ac.signal});
+      const b = now();
+      clearTimeout(tm);
+      const S = Date.parse(r.headers.get('Date'));
+      if (!S) throw Error('no Date header');
+      rtt = b - a;
+      lo = Math.max(lo, S - b); hi = Math.min(hi, S + 1000 - a);
+      if (lo > hi) throw Error('clock moved during the check');
+    }
+  } catch (e) { /* use what we have, if it is good enough */ }
+  if (lo <= hi && hi - lo < 2000 && Math.abs(Date.now() - now()) < 100) {
+    let corr = (lo + hi) / 2, unc = (hi - lo) / 2;
+    if (sync && sync.unc < unc && sync.corr >= lo && sync.corr <= hi) ({corr, unc} = sync); // older, finer value still fits
+    sync = {k: 's', t: Date.now(), corr: Math.round(corr), unc: Math.round(unc)};
+    add(sync);
+  }
+  syncing = false;
+}
+const corrNow = () => sync ? sync.corr : 0;
+
+/* ---------- position ---------- */
+function onPos(p) {
+  if (!logging || dead) return;
+  const c = p.coords, rx = Date.now(), age = rx - p.timestamp;
+  const ok = age > -1000 && age < 864e5;        // a sane fix time; otherwise use the time of arrival
+  const t = ok ? p.timestamp : rx;
+  wErr = '';
+  if (lastPt && lastPt.t === t && lastPt.lat === c.latitude && lastPt.lon === c.longitude) return; // same fix again
+  lastPt = {k: 'p', t, fix: p.timestamp, rx, lat: c.latitude, lon: c.longitude, alt: c.altitude,
+            acc: c.accuracy, aacc: c.altitudeAccuracy, spd: c.speed, hdg: c.heading};
+  add(lastPt);
+}
+function onErr(e) {
+  if (e.code === 1) {
+    if (logging) stop('stop_location_refused');
+    wErr = 'Location refused. Allow it in Settings > Privacy & Security > Location Services > Safari Websites (While Using, Precise), then reload.';
+  } else wErr = 'No position from the phone right now (' + e.message + '). Still trying.';
+}
+function watch() {
+  if (watchId !== null) navigator.geolocation.clearWatch(watchId);
+  lastWatch = Date.now();
+  watchId = navigator.geolocation.watchPosition(onPos, onErr, {enableHighAccuracy: true, maximumAge: 0});
+}
+async function keepAwake() {
+  if (!logging || lock || document.visibilityState !== 'visible') return;
+  try {
+    if (!navigator.wakeLock) throw Error('not supported');
+    lock = await navigator.wakeLock.request('screen');
+    lock.addEventListener('release', () => { lock = null; });
+    wLock = '';
+    if (!logging) lock.release();
+  } catch (e) {
+    lock = null;
+    if (logging) wLock = 'The screen may lock by itself, which stops the log. Set Auto-Lock to Never (Settings > Display & Brightness), Low Power Mode off.';
+  }
+}
+function start(what) {
+  if (!navigator.geolocation) { wErr = 'This browser gives no location. Open the link in Safari.'; return; }
+  logging = true;
+  if (what === 'start') startT = Date.now();
+  ev(what);
+  watch(); keepAwake();
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+}
+function stop(what) {
+  logging = false;
+  if (watchId !== null) navigator.geolocation.clearWatch(watchId);
+  watchId = null;
+  if (what) ev(what);
+  if (lock) lock.release();
+  wLock = '';
+}
+function label(name) {
+  const t = Date.now(), r = {k: 'l', t, name};
+  if (lastPt) Object.assign(r, {lat: lastPt.lat, lon: lastPt.lon, alt: lastPt.alt, acc: lastPt.acc, pt: lastPt.t});
+  add(r);
+  keepAwake();
+}
+
+/* ---------- GPX ---------- */
+const esc = s => String(s).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f￾￿]/g, '').replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
+const iso = ms => new Date(ms).toISOString();
+const num = v => typeof v === 'number' && isFinite(v);
+const tag = (n, v, d) => num(v) ? `<gl:${n}>${d === undefined ? v : v.toFixed(d)}</gl:${n}>` : '';
+function gpx() {
+  const syncs = recs.filter(r => r.k === 's');
+  const near = (a, t, f) => a.reduce((m, x) => !m || Math.abs(f(x) - t) < Math.abs(f(m) - t) ? x : m, null);
+  const corr = t => { const s = near(syncs, t, x => x.t); return s ? s.corr : 0; };
+  const pts = recs.filter(r => r.k === 'p').sort((a, b) => a.t - b.t);
+  const cuts = recs.filter(r => r.k === 'e' && /^(start|stop|resume)/.test(r.what)).map(r => r.t);
+  const ex = [], segs = [], wpts = [];
+  for (const s of syncs) ex.push(`<gl:clock_check phone_time="${iso(s.t)}" correction_s="${(s.corr / 1000).toFixed(3)}" uncertainty_s="${(s.unc / 1000).toFixed(3)}"/>`);
+  if (!syncs.length) ex.push('<gl:clock_check_missing>Times are the phone clock, not corrected</gl:clock_check_missing>');
+  for (const e of recs) if (e.k === 'e') ex.push(`<gl:event phone_time="${iso(e.t)}" time="${iso(e.t + corr(e.t))}">${esc(e.what)}</gl:event>`);
+  let prev = null;
+  for (const p of pts) {
+    if (prev && p.t - prev.t > GAP) ex.push(`<gl:gap from="${iso(prev.t + corr(prev.t))}" to="${iso(p.t + corr(p.t))}" seconds="${((p.t - prev.t) / 1000).toFixed(1)}"/>`);
+    if (!prev || p.t - prev.t > GAP || cuts.some(c => c > prev.t && c <= p.t)) segs.push([]);
+    const k = corr(p.t);
+    segs[segs.length - 1].push(`<trkpt lat="${p.lat.toFixed(8)}" lon="${p.lon.toFixed(8)}">${num(p.alt) ? `<ele>${p.alt.toFixed(2)}</ele>` : ''}<time>${iso(p.t + k)}</time><extensions>` +
+      tag('accuracy_m', p.acc, 2) + tag('altitude_accuracy_m', p.aacc, 2) + tag('speed_mps', p.spd, 3) + tag('heading_deg', p.hdg, 1) +
+      `<gl:phone_time>${iso(p.t)}</gl:phone_time><gl:phone_received_time>${iso(p.rx)}</gl:phone_received_time>` + tag('clock_correction_s', k / 1000, 3) + '</extensions></trkpt>');
+    prev = p;
+  }
+  for (const l of recs) if (l.k === 'l') {
+    const k = corr(l.t);
+    let q = l;
+    if (!num(l.lat)) { const p = near(pts, l.t, x => x.t); q = p && {lat: p.lat, lon: p.lon, alt: p.alt, acc: p.acc, pt: p.t}; } // pressed before the first fix
+    if (!q) { ex.push(`<gl:label_without_position phone_time="${iso(l.t)}" time="${iso(l.t + k)}">${esc(l.name)}</gl:label_without_position>`); continue; }
+    wpts.push(`<wpt lat="${q.lat.toFixed(8)}" lon="${q.lon.toFixed(8)}">${num(q.alt) ? `<ele>${q.alt.toFixed(2)}</ele>` : ''}<time>${iso(l.t + k)}</time><name>${esc(l.name)}</name><extensions>` +
+      tag('accuracy_m', q.acc, 2) + tag('position_age_s', (l.t - q.pt) / 1000, 3) + `<gl:phone_time>${iso(l.t)}</gl:phone_time>` + tag('clock_correction_s', k / 1000, 3) + '</extensions></wpt>');
+  }
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="GPX logger page" xmlns="http://www.topografix.com/GPX/1/1" xmlns:gl="urn:gpx-logger:1" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.topografix.com/GPX/1/1 http://www.topografix.com/GPX/1/1/gpx.xsd">
+<metadata><name>GPS log</name><desc>time = phone time + clock_correction_s (UTC)</desc><time>${iso(Date.now() + corrNow())}</time><extensions>
+${ex.join('\n')}
+</extensions></metadata>
+${wpts.join('\n')}
+<trk><name>Track</name>
+${segs.map(s => '<trkseg>\n' + s.join('\n') + '\n</trkseg>').join('\n')}
+</trk>
+</gpx>
+`;
+}
+function file() {
+  if (!recs.some(r => r.k === 'p' || r.k === 'l')) { flash('Nothing to save yet'); return null; }
+  const name = 'track_' + iso(Date.now() + corrNow()).slice(0, 19).replace(/:/g, '') + 'Z.gpx';
+  return new File([gpx()], name, {type: 'application/gpx+xml'});
+}
+function download(f) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(f); a.download = f.name;
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  unsaved = false;
+  flash('Download started: ' + f.name);
+}
+async function share() {
+  const f = file();
+  if (!f) return;
+  if (!navigator.canShare || !navigator.canShare({files: [f]})) return download(f);
+  const n = recs.length;
+  try {
+    await navigator.share({files: [f]});
+    if (recs.filter((r, i) => i >= n && (r.k === 'p' || r.k === 'l')).length === 0) unsaved = false;
+    flash('Handed over: ' + f.name);
+  } catch (e) {
+    flash(e.name === 'AbortError' ? 'Not shared. The track is still here.' : 'Share failed (' + e.name + '). Try "Download instead".');
+  }
+}
+
+/* ---------- screen ---------- */
+let flashText = '', flashEnd = 0;
+function flash(s) { flashText = s; flashEnd = Date.now() + 5000; }
+function ask(q, yes, no) {
+  return new Promise(ok => {
+    $('q').textContent = q; $('yes').textContent = yes; $('no').textContent = no;
+    const d = $('dlg'), end = v => { d.oncancel = null; d.close(); ok(v); };
+    $('yes').onclick = () => end(true); $('no').onclick = () => end(false); d.oncancel = () => ok(false);
+    d.showModal();
+  });
+}
+const hms = ms => { const s = Math.max(0, Math.floor(ms / 1000)), p = x => String(x).padStart(2, '0'); return (s >= 3600 ? Math.floor(s / 3600) + ':' + p(Math.floor(s / 60) % 60) : Math.floor(s / 60)) + ':' + p(s % 60); };
+let skew = Date.now() - performance.now();
+function tick() {
+  if (dead) return;
+  const now = Date.now();
+  $('clock').firstChild.data = iso(now + corrNow()).slice(11, 21) + ' ';
+  const s2 = now - performance.now();
+  if (Math.abs(s2 - skew) > 300) { ev('phone_clock_changed_or_phone_slept ' + ((s2 - skew) / 1000).toFixed(1) + ' s'); doSync(); }
+  skew = s2;
+}
+function draw() {
+  if (dead) return;
+  const now = Date.now();
+  if (sync) {
+    const off = -sync.corr / 1000, m = Math.round((now - sync.t) / 60000);
+    $('sync').textContent = `Phone clock is ${off >= 0 ? '+' : '-'}${Math.abs(off).toFixed(1)} s off, corrected \u00b1${(sync.unc / 1000).toFixed(1)} s (${m < 1 ? 'just now' : m + ' min ago'})`;
+  } else $('sync').textContent = syncing ? 'Checking the clock...' : 'No network: using the phone clock, NOT corrected';
+  const st = $('state'), since = logging ? now - Math.max(lastPt ? lastPt.t : 0, startT) : 0;
+  st.className = !logging ? '' : since > 3000 ? 'bad' : 'on';
+  st.textContent = !logging ? (recs.some(r => r.k === 'p') ? 'STOPPED' : 'Not logging') : since > 3000 ? 'NO GPS UPDATE for ' + hms(since) : lastPt && lastPt.t >= startT ? 'LOGGING' : 'Waiting for GPS';
+  $('el').textContent = logging ? hms(now - startT) : $('el').textContent;
+  $('n').textContent = recs.reduce((a, r) => a + (r.k === 'p'), 0);
+  $('acc').textContent = lastPt ? '\u00b1' + (lastPt.acc < 10 ? lastPt.acc.toFixed(1) : Math.round(lastPt.acc)) + ' m' : '-';
+  $('acc').style.color = lastPt && lastPt.acc > 20 ? '#c80000' : '';
+  const L = recs.filter(r => r.k === 'l'), l = L[L.length - 1];
+  $('last').textContent = now < flashEnd ? flashText : l ? `Label ${L.length}: ${l.name} at ${iso(l.t + corrNow()).slice(11, 21)}` : 'No label yet';
+  for (const b of $('marks').children) b.classList.toggle('done', L.some(x => x.name === b.textContent));
+  $('go').textContent = logging ? 'Stop' : recs.some(r => r.k === 'p') ? 'Start again' : 'Start';
+  $('go').className = logging ? 'stop' : '';
+  const w = wErr || dbBad || wLock || (logging && lastPt && lastPt.acc > 100 ? 'Very poor accuracy. Is Precise Location on for Safari Websites?' : '');
+  if ($('warn').textContent !== w) $('warn').textContent = w;
+  $('warn').className = w ? 'on' : '';
+  // a stalled watch is started afresh every 10 s
+  if (logging && since > 10000 && now - lastWatch > 10000 && document.visibilityState === 'visible') watch();
+}
+for (let i = 1; i <= 8; i++) {
+  const b = document.createElement('button');
+  b.textContent = 'mark ' + i;
+  b.onclick = () => { label(b.textContent); pressed(b); };
+  $('marks').append(b);
+}
+function pressed(b) {
+  if (b) { b.classList.add('hit'); setTimeout(() => b.classList.remove('hit'), 600); }
+  if (!logging) flash('Label saved, but NOT LOGGING. Press Start.'); else flashEnd = 0;
+  draw();
+}
+$('f').onsubmit = e => {
+  e.preventDefault();
+  const v = $('txt').value.trim();
+  if (!v) { flash('Type a label first'); return draw(); }
+  label(v); $('txt').value = ''; $('txt').blur(); pressed();
+};
+$('go').onclick = async () => {
+  if (!logging) start('start');
+  else if (await ask('Stop logging?', 'Stop', 'Keep logging')) { if (logging) stop('stop'); }
+  draw();
+};
+$('save').onclick = () => { share().then(draw); };
+$('dl').onclick = () => { const f = file(); if (f) download(f); draw(); };
+$('clr').onclick = async () => {
+  if (logging) { flash('Stop logging first'); return draw(); }
+  if (!await ask((unsaved ? 'This track has NOT been saved or shared. ' : '') + 'Delete all points and labels from this phone?', 'Delete', 'Keep')) return;
+  const done = () => { recs.length = 0; lastPt = null; unsaved = false; $('el').textContent = '0:00'; if (sync) add(sync); flash('Cleared'); draw(); };
+  if (!db) return done();
+  const t = db.transaction('log', 'readwrite');
+  t.objectStore('log').clear();
+  t.oncomplete = done;
+  t.onerror = () => { flash('Could not clear'); draw(); };
+};
+document.addEventListener('visibilitychange', () => {
+  if (dead) return;
+  if (logging) ev(document.visibilityState === 'visible' ? 'page_visible' : 'page_hidden');
+  if (document.visibilityState === 'visible') { if (logging) { watch(); keepAwake(); } doSync(); }
+});
+document.addEventListener('click', () => keepAwake());
+window.addEventListener('online', doSync);
+
+(async () => {
+  try {
+    db = await openDb();
+    const old = await new Promise((ok, no) => { const r = db.transaction('log').objectStore('log').getAll(); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
+    const early = recs.splice(0);               // pressed while the store was opening
+    for (const r of old) recs.push(r);
+    for (const r of early) add(r);
+  } catch (e) { storeFail(e); }
+  for (const r of recs) { if (r.k === 'p') { lastPt = r; unsaved = true; } if (r.k === 's') sync = r; if (r.k === 'l') unsaved = true; }
+  // only one open copy may log: the newest takes over, an older tab stops
+  if (navigator.locks) navigator.locks.request('gpxlogger', {steal: true}, () => new Promise(() => {})).catch(() => {
+    stop(); dead = true;
+    $('state').className = 'bad'; $('state').textContent = 'Opened in another tab: use that one';
+    document.querySelectorAll('button,input').forEach(b => { b.disabled = true; });
+  });
+  const runs = recs.filter(r => r.k === 'e' && /^(start|stop)/.test(r.what)), last = runs[runs.length - 1];
+  if (last && last.what === 'start') { startT = last.t; start('resume_after_reload'); }   // was logging: carry on
+  setInterval(tick, 50); setInterval(draw, 250); draw();
+  doSync(); setInterval(() => { if (document.visibilityState === 'visible') doSync(); }, 300000);
+  if ('serviceWorker' in navigator && isSecureContext && location.protocol !== 'file:') {
+    try {
+      await navigator.serviceWorker.register('sw.js');
+      await navigator.serviceWorker.ready;
+      $('off').textContent = 'Stored for offline use.';
+    } catch (e) { /* works without it, only a reload then needs the network */ }
+  }
+})();
+</script>
+</body>
+</html>
