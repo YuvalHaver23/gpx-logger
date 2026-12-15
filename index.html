@@ -29,6 +29,10 @@ button:active{background:#ffd400}
 #marks button{height:66px;font-size:19px;padding:0}
 #marks button.done{background:#cfe6ff}
 #marks button:active,#marks button.hit{background:#ffd400}
+#src{display:flex;gap:8px;align-items:center;margin:14px 0}
+#setsrc{width:130px;height:66px;font-size:19px}
+#src div{flex:1;text-align:center;font-size:14px}
+#dist{display:block;font-size:38px;line-height:1.1;font-variant-numeric:tabular-nums}
 form{display:flex;gap:8px}
 #txt{flex:1;min-width:0;height:54px;font-size:18px;padding:0 12px;border:2px solid #000;border-radius:12px;-webkit-user-select:text;user-select:text}
 form button{width:96px;font-size:19px}
@@ -54,10 +58,11 @@ dialog button{height:58px}
 <div id="last">No label yet</div>
 <div id="warn"></div>
 <button id="go">Start</button>
-<div id="marks"></div>
+<div id="src"><button id="setsrc">Set source</button><div><b id="dist">-</b><span id="dinfo">distance from source</span></div></div>
 <form id="f"><input id="txt" placeholder="Other label" maxlength="60" autocomplete="off" enterkeyhint="done"><button>Label</button></form>
 <button id="save">Save / Share GPX</button>
 <div id="more"><button id="dl">Download instead</button><button id="clr">Clear</button></div>
+<div id="marks"></div>
 <div id="foot"><span id="off">Not yet stored for offline use.</span> Keep this page open and the screen on: iPhone stops it when the screen locks or you switch app. The track stays on this phone.</div>
 <dialog id="dlg"><span id="q"></span><div><button id="no"></button><button id="yes"></button></div></dialog>
 
@@ -164,7 +169,7 @@ async function keepAwake() {
 }
 function start(what) {
   if (!navigator.geolocation) { wErr = 'This browser gives no location. Open the link in Safari.'; return; }
-  logging = true;
+  logging = true; flashEnd = 0;
   if (what === 'start') startT = Date.now();
   ev(what);
   watch(); keepAwake();
@@ -178,11 +183,19 @@ function stop(what) {
   if (lock) lock.release();
   wLock = '';
 }
-function label(name) {
+function label(name, src) {
   const t = Date.now(), r = {k: 'l', t, name};
+  if (src) r.src = true;
   if (lastPt) Object.assign(r, {lat: lastPt.lat, lon: lastPt.lon, alt: lastPt.alt, acc: lastPt.acc, pt: lastPt.t});
   add(r);
   keepAwake();
+}
+
+// the source is a label named "source"; the newest one counts
+const source = () => recs.reduce((m, r) => r.k === 'l' && r.src ? r : m, null);
+function metres(a, b) {
+  const q = Math.PI / 180, h = Math.sin((b.lat - a.lat) * q / 2) ** 2 + Math.cos(a.lat * q) * Math.cos(b.lat * q) * Math.sin((b.lon - a.lon) * q / 2) ** 2;
+  return 2 * 6371008.8 * Math.asin(Math.sqrt(h));
 }
 
 /* ---------- GPX ---------- */
@@ -291,6 +304,10 @@ function draw() {
   $('el').textContent = logging ? hms(now - startT) : $('el').textContent;
   $('n').textContent = recs.reduce((a, r) => a + (r.k === 'p'), 0);
   $('acc').textContent = lastPt ? '\u00b1' + (lastPt.acc < 10 ? lastPt.acc.toFixed(1) : Math.round(lastPt.acc)) + ' m' : '-';
+  const src = source(), d = src && lastPt ? metres(src, lastPt) : null;
+  $('dist').textContent = d === null ? '-' : (d < 10 ? d.toFixed(1) : Math.round(d)) + ' m';
+  $('dinfo').textContent = d === null ? 'distance from source' : `from source, \u00b1${Math.round(Math.hypot(src.acc, lastPt.acc))} m`;
+  $('setsrc').textContent = src ? 'Move source' : 'Set source';
   $('acc').style.color = lastPt && lastPt.acc > 20 ? '#c80000' : '';
   const L = recs.filter(r => r.k === 'l'), l = L[L.length - 1];
   $('last').textContent = now < flashEnd ? flashText : l ? `Label ${L.length}: ${l.name} at ${iso(l.t + corrNow()).slice(11, 21)}` : 'No label yet';
@@ -314,6 +331,14 @@ function pressed(b) {
   if (!logging) flash('Label saved, but NOT LOGGING. Press Start.'); else flashEnd = 0;
   draw();
 }
+$('setsrc').onclick = async () => {
+  const fresh = () => logging && lastPt && Date.now() - lastPt.t < 5000;
+  if (!fresh()) { flash(logging ? 'No fresh GPS position yet, wait' : 'Press Start first'); return draw(); }
+  if (source() && !await ask('Move the source to where you stand now?', 'Move it here', 'Keep it')) return;
+  if (!fresh()) { flash('No fresh GPS position, source not set'); return draw(); }
+  label('source', true);
+  draw();
+};
 $('f').onsubmit = e => {
   e.preventDefault();
   const v = $('txt').value.trim();
@@ -329,7 +354,7 @@ $('save').onclick = () => { share().then(draw); };
 $('dl').onclick = () => { const f = file(); if (f) download(f); draw(); };
 $('clr').onclick = async () => {
   if (logging) { flash('Stop logging first'); return draw(); }
-  if (!await ask((unsaved ? 'This track has NOT been saved or shared. ' : '') + 'Delete all points and labels from this phone?', 'Delete', 'Keep')) return;
+  if (!await ask((unsaved ? 'This track has NOT been saved or shared. ' : '') + 'Delete all points, labels and the source from this phone?', 'Delete', 'Keep')) return;
   const done = () => { recs.length = 0; lastPt = null; unsaved = false; $('el').textContent = '0:00'; if (sync) add(sync); flash('Cleared'); draw(); };
   if (!db) return done();
   const t = db.transaction('log', 'readwrite');
