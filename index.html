@@ -76,7 +76,7 @@ dialog button{height:58px}
 <div id="src"><button id="setsrc">Set source</button><div><b id="dist">-</b><span id="dinfo">distance from source</span></div></div>
 <form id="f"><input id="txt" placeholder="Other label" maxlength="60" autocomplete="off" enterkeyhint="done"><button>Label</button></form>
 <button id="save">Save / Share GPX</button>
-<div id="more"><button id="dl">Download instead</button><button id="clr">Clear</button></div>
+<div id="more"><button id="dl">Download</button><button id="beep">Test beep</button><button id="clr">Clear</button></div>
 <div id="marks"></div>
 <ul id="hist"></ul>
 <div id="foot"><span id="off">Not yet stored for offline use.</span> Keep this page open and the screen on: iPhone stops it when the screen locks or you switch app. The track stays on this phone; only "Got it" replies are sent.</div>
@@ -289,21 +289,26 @@ async function gotIt() {
 function sound() {                               // iPhone allows sound only after a tap
   if (!topic) return;
   try {
+    if (navigator.audioSession) navigator.audioSession.type = 'playback';   // otherwise silent mode mutes it
     audio = audio || new (window.AudioContext || window.webkitAudioContext)();
     if (audio.state !== 'running') audio.resume().catch(() => {});
   } catch (e) { audio = null; }
 }
-function beep() {
+async function beep() {                          // returns what happened, for the test button
   try {
-    if (!audio || audio.state !== 'running') return;
+    if (!audio) return 'no sound yet, tap the page once';
+    if (audio.state !== 'running') await Promise.race([audio.resume(), wait(2000)]);   // it may have been interrupted
+    if (audio.state !== 'running') return 'sound blocked (' + audio.state + ')';
     for (const at of [0, 0.25, 0.5]) {
       const o = audio.createOscillator(), g = audio.createGain();
-      o.frequency.value = 1000; g.gain.value = 0.4;
+      o.type = 'square'; o.frequency.value = 1000; g.gain.value = 0.6;
       o.connect(g); g.connect(audio.destination);
-      o.start(audio.currentTime + at); o.stop(audio.currentTime + at + 0.15);
+      o.start(audio.currentTime + at + 0.05); o.stop(audio.currentTime + at + 0.2);
     }
-  } catch (e) { /* silent */ }
+    return 'Beep played' + (navigator.audioSession ? '' : ' (silent mode may mute it)');
+  } catch (e) { return 'sound failed (' + e.name + ')'; }
 }
+$('beep').onclick = async () => { if (!topic) flash('Messages are off'); else { sound(); flash(await beep()); } draw(); };
 $('got').onclick = gotIt;
 $('hide').onclick = hideMsg;
 setInterval(() => {                              // reconnect by itself, at most every 10 s
@@ -381,7 +386,7 @@ async function share() {
     if (recs.filter((r, i) => i >= n && (r.k === 'p' || r.k === 'l')).length === 0) unsaved = false;
     flash('Handed over: ' + f.name);
   } catch (e) {
-    flash(e.name === 'AbortError' ? 'Not shared. The track is still here.' : 'Share failed (' + e.name + '). Try "Download instead".');
+    flash(e.name === 'AbortError' ? 'Not shared. The track is still here.' : 'Share failed (' + e.name + '). Try "Download".');
   }
 }
 
