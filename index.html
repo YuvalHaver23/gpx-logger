@@ -14,7 +14,21 @@ button:active{background:#ffd400}
 #clock{font-size:46px;font-weight:700;line-height:1.1;text-align:center;font-variant-numeric:tabular-nums}
 #clock small{font-size:18px}
 #sync{text-align:center;font-size:14px;height:20px;white-space:nowrap}
-#state{margin:8px 0;padding:8px;border-radius:12px;text-align:center;font-size:21px;font-weight:800;background:#ddd}
+#net{text-align:center;font-size:13px;height:18px;white-space:nowrap}
+#net.bad{color:#c80000;font-weight:700}
+/* the message lies over the clock area, never over the buttons, and pushes nothing down */
+#top{position:sticky;top:0;z-index:2;background:#fff;padding:4px 0}
+#msg{position:absolute;left:0;right:0;top:100%;height:234px;display:flex;flex-direction:column;padding:8px 10px;border:4px solid #000;border-radius:14px;background:#ffd400}
+#msg[hidden]{display:none}
+#mt{flex:1;overflow:auto;font-size:32px;line-height:1.15;font-weight:800;text-align:center;overflow-wrap:anywhere}
+#mt.long{font-size:22px}
+#mh{font-size:14px;white-space:nowrap;font-weight:700;text-align:center}
+#mb{display:flex;gap:8px}
+#mb button{height:54px;font-size:20px;flex:1}
+#got{flex:2!important;background:#000;color:#fff}
+#hist{margin:12px 0 0;padding:0;list-style:none;font-size:15px}
+#hist li{border-top:1px solid #bbb;padding:5px 0;overflow-wrap:anywhere}
+#state{margin:0;padding:8px;border-radius:12px;text-align:center;font-size:21px;font-weight:800;background:#ddd}
 #state.on{background:#087a2c;color:#fff}
 #state.bad{background:#c80000;color:#fff}
 /* fixed height: a warning that appears must never move the buttons under the thumb */
@@ -47,9 +61,10 @@ dialog button{height:58px}
 </style>
 </head>
 <body>
+<div id="top"><div id="state">Not logging</div><div id="msg" role="alert" hidden><div id="mh"></div><div id="mt" dir="auto"></div><div id="mb"><button id="got">Got it</button><button id="hide">Hide</button></div></div></div>
 <div id="clock">--:--:--.- <small>UTC</small></div>
 <div id="sync">Checking the clock...</div>
-<div id="state">Not logging</div>
+<div id="net"></div>
 <div id="stats">
   <div><b id="el">0:00</b>elapsed</div>
   <div><b id="n">0</b>points</div>
@@ -63,7 +78,8 @@ dialog button{height:58px}
 <button id="save">Save / Share GPX</button>
 <div id="more"><button id="dl">Download instead</button><button id="clr">Clear</button></div>
 <div id="marks"></div>
-<div id="foot"><span id="off">Not yet stored for offline use.</span> Keep this page open and the screen on: iPhone stops it when the screen locks or you switch app. The track stays on this phone.</div>
+<ul id="hist"></ul>
+<div id="foot"><span id="off">Not yet stored for offline use.</span> Keep this page open and the screen on: iPhone stops it when the screen locks or you switch app. The track stays on this phone; only "Got it" replies are sent.</div>
 <dialog id="dlg"><span id="q"></span><div><button id="no"></button><button id="yes"></button></div></dialog>
 
 <script>
@@ -198,6 +214,104 @@ function metres(a, b) {
   return 2 * 6371008.8 * Math.asin(Math.sqrt(h));
 }
 
+/* ---------- messages from the laptop ----------
+   A relay (ntfy.sh) passes short texts. Its secret topic comes in the link after '#m=' and is kept on this
+   phone. Nothing here may disturb the logging: every entry point catches its own errors. */
+const RELAY = 'https://ntfy.sh/';
+const mem = (k, v) => { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch (e) { return null; } };
+let topic = '', es = null, heard = 0, opened = 0, audio = null, shown = null, unread = 0;
+function readTopic() {
+  const m = /^#m=([A-Za-z0-9_-]{16,64})$/.exec(location.hash);
+  if (m) mem('topic', m[1]);
+  topic = m ? m[1] : mem('topic') || '';
+}
+function listen() {
+  if (!topic || dead) return;
+  if (es) es.close();
+  opened = heard = Date.now();
+  try {
+    es = new EventSource(RELAY + topic + '/sse?since=' + (+mem('lastMsg') ? +mem('lastMsg') - 120 : '10m'));   // also brings what was missed; repeats are dropped by id
+    const alive = () => { heard = Date.now(); };
+    es.onopen = alive;
+    es.addEventListener('open', alive);
+    es.addEventListener('keepalive', alive);     // every 45 s
+    es.onmessage = e => { alive(); try { onMsg(JSON.parse(e.data)); } catch (x) { /* not a message */ } };
+  } catch (e) { es = null; }
+}
+const online = () => !!es && es.readyState === 1 && Date.now() - heard < 100000;
+function onMsg(d) {
+  if (!d || d.event !== 'message' || typeof d.message !== 'string' || typeof d.id !== 'string') return;
+  let ids = [];
+  try { ids = JSON.parse(mem('seenMsgs')) || []; } catch (e) { /* start afresh */ }
+  if (ids.includes(d.id) || recs.some(r => r.k === 'm' && r.id === d.id)) return;
+  mem('seenMsgs', JSON.stringify([...ids, d.id].slice(-100)));
+  const text = d.message.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 200);
+  if (!text) return;
+  const m = {k: 'm', t: Date.now(), id: d.id, sent: num(d.time) ? d.time * 1000 : Date.now(), text};
+  mem('lastMsg', Math.max(+mem('lastMsg') || 0, Math.floor(m.sent / 1000)));
+  add(m);
+  unread++;
+  showMsg(shown && shown.sent > m.sent ? shown : m);      // after a gap they can arrive out of order
+  beep();
+}
+function showMsg(m) {
+  shown = m;
+  $('mt').textContent = m.text;
+  $('mt').className = m.text.length > 45 ? 'long' : '';
+  $('mh').textContent = 'Message ' + iso(m.sent).slice(11, 19) + ' UTC' + (unread > 1 ? ` (${unread} unread, see bottom)` : '');
+  $('got').textContent = 'Got it'; $('got').disabled = false;
+  $('msg').hidden = false;
+  hist();
+}
+function hideMsg() { if (shown) mem('doneMsg', shown.id); shown = null; unread = 0; $('msg').hidden = true; }
+const msgs = () => recs.filter(r => r.k === 'm').sort((a, b) => a.sent - b.sent);
+function hist() {
+  $('hist').replaceChildren(...msgs().slice(-5).reverse().map(r => {
+    const li = document.createElement('li'); li.dir = 'auto'; li.textContent = iso(r.sent).slice(11, 19) + '  ' + r.text; return li;
+  }));
+}
+async function gotIt() {
+  const m = shown;
+  if (!m) return;
+  $('got').disabled = true; $('got').textContent = 'Sending...';
+  const ac = new AbortController(), tm = setTimeout(() => ac.abort(), 8000);
+  let ok = false;
+  try {
+    const r = await fetch(RELAY + topic + '-ack', {method: 'POST', body: `GOT IT ${iso(Date.now() + corrNow()).slice(11, 19)} UTC: ${m.text}`, signal: ac.signal});
+    ok = r.ok;
+  } catch (e) { /* no network */ }
+  clearTimeout(tm);
+  if (ok) ev('got_it ' + m.text);
+  if (shown !== m) return;                       // a newer message came meanwhile
+  if (ok) return hideMsg();
+  $('got').disabled = false; $('got').textContent = 'Not sent, tap again';
+}
+function sound() {                               // iPhone allows sound only after a tap
+  if (!topic) return;
+  try {
+    audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+    if (audio.state !== 'running') audio.resume().catch(() => {});
+  } catch (e) { audio = null; }
+}
+function beep() {
+  try {
+    if (!audio || audio.state !== 'running') return;
+    for (const at of [0, 0.25, 0.5]) {
+      const o = audio.createOscillator(), g = audio.createGain();
+      o.frequency.value = 1000; g.gain.value = 0.4;
+      o.connect(g); g.connect(audio.destination);
+      o.start(audio.currentTime + at); o.stop(audio.currentTime + at + 0.15);
+    }
+  } catch (e) { /* silent */ }
+}
+$('got').onclick = gotIt;
+$('hide').onclick = hideMsg;
+setInterval(() => {                              // reconnect by itself, at most every 10 s
+  if (topic && !dead && !online() && document.visibilityState === 'visible' && Date.now() - opened > 10000) listen();
+}, 2000);
+window.addEventListener('online', listen);
+window.addEventListener('hashchange', () => { readTopic(); listen(); });
+
 /* ---------- GPX ---------- */
 const esc = s => String(s).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f￾￿]/g, '').replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
 const iso = ms => new Date(ms).toISOString();
@@ -213,6 +327,7 @@ function gpx() {
   for (const s of syncs) ex.push(`<gl:clock_check phone_time="${iso(s.t)}" correction_s="${(s.corr / 1000).toFixed(3)}" uncertainty_s="${(s.unc / 1000).toFixed(3)}"/>`);
   if (!syncs.length) ex.push('<gl:clock_check_missing>Times are the phone clock, not corrected</gl:clock_check_missing>');
   for (const e of recs) if (e.k === 'e') ex.push(`<gl:event phone_time="${iso(e.t)}" time="${iso(e.t + corr(e.t))}">${esc(e.what)}</gl:event>`);
+  for (const m of recs) if (m.k === 'm') ex.push(`<gl:message sent="${iso(m.sent)}" received="${iso(m.t + corr(m.t))}">${esc(m.text)}</gl:message>`);
   let prev = null;
   for (const p of pts) {
     if (prev && p.t - prev.t > GAP) ex.push(`<gl:gap from="${iso(prev.t + corr(prev.t))}" to="${iso(p.t + corr(p.t))}" seconds="${((p.t - prev.t) / 1000).toFixed(1)}"/>`);
@@ -298,6 +413,8 @@ function draw() {
     const off = -sync.corr / 1000, m = Math.round((now - sync.t) / 60000);
     $('sync').textContent = `Phone clock is ${off >= 0 ? '+' : '-'}${Math.abs(off).toFixed(1)} s off, corrected \u00b1${(sync.unc / 1000).toFixed(1)} s (${m < 1 ? 'just now' : m + ' min ago'})`;
   } else $('sync').textContent = syncing ? 'Checking the clock...' : 'No network: using the phone clock, NOT corrected';
+  $('net').className = topic && !online() ? 'bad' : '';
+  $('net').textContent = !topic ? 'Messages off (open the link that has the code)' : online() ? 'Messages: connected' : 'Messages: NOT connected, retrying';
   const st = $('state'), since = logging ? now - Math.max(lastPt ? lastPt.t : 0, startT) : 0;
   st.className = !logging ? '' : since > 3000 ? 'bad' : 'on';
   st.textContent = !logging ? (recs.some(r => r.k === 'p') ? 'STOPPED' : 'Not logging') : since > 3000 ? 'NO GPS UPDATE for ' + hms(since) : lastPt && lastPt.t >= startT ? 'LOGGING' : 'Waiting for GPS';
@@ -355,7 +472,7 @@ $('dl').onclick = () => { const f = file(); if (f) download(f); draw(); };
 $('clr').onclick = async () => {
   if (logging) { flash('Stop logging first'); return draw(); }
   if (!await ask((unsaved ? 'This track has NOT been saved or shared. ' : '') + 'Delete all points, labels and the source from this phone?', 'Delete', 'Keep')) return;
-  const done = () => { recs.length = 0; lastPt = null; unsaved = false; $('el').textContent = '0:00'; if (sync) add(sync); flash('Cleared'); draw(); };
+  const done = () => { recs.length = 0; lastPt = null; unsaved = false; $('el').textContent = '0:00'; if (sync) add(sync); hist(); flash('Cleared'); draw(); };
   if (!db) return done();
   const t = db.transaction('log', 'readwrite');
   t.objectStore('log').clear();
@@ -365,9 +482,9 @@ $('clr').onclick = async () => {
 document.addEventListener('visibilitychange', () => {
   if (dead) return;
   if (logging) ev(document.visibilityState === 'visible' ? 'page_visible' : 'page_hidden');
-  if (document.visibilityState === 'visible') { if (logging) { watch(); keepAwake(); } doSync(); }
+  if (document.visibilityState === 'visible') { if (logging) { watch(); keepAwake(); } doSync(); listen(); }
 });
-document.addEventListener('click', () => keepAwake());
+document.addEventListener('click', () => { keepAwake(); sound(); });
 window.addEventListener('online', doSync);
 
 (async () => {
@@ -382,11 +499,16 @@ window.addEventListener('online', doSync);
   // only one open copy may log: the newest takes over, an older tab stops
   if (navigator.locks) navigator.locks.request('gpxlogger', {steal: true}, () => new Promise(() => {})).catch(() => {
     stop(); dead = true;
+    if (es) es.close();
+    $('msg').hidden = true; $('net').textContent = '';
     $('state').className = 'bad'; $('state').textContent = 'Opened in another tab: use that one';
     document.querySelectorAll('button,input').forEach(b => { b.disabled = true; });
   });
   const runs = recs.filter(r => r.k === 'e' && /^(start|stop)/.test(r.what)), last = runs[runs.length - 1];
   if (last && last.what === 'start') { startT = last.t; start('resume_after_reload'); }   // was logging: carry on
+  readTopic(); listen(); hist();
+  const lm = msgs().pop();
+  if (lm && lm.id !== mem('doneMsg') && Date.now() - lm.t < 600000) { unread = 1; showMsg(lm); }       // not yet acknowledged before a reload
   setInterval(tick, 50); setInterval(draw, 250); draw();
   doSync(); setInterval(() => { if (document.visibilityState === 'visible') doSync(); }, 300000);
   if ('serviceWorker' in navigator && isSecureContext && location.protocol !== 'file:') {
